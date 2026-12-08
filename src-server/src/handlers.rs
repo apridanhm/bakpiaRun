@@ -310,8 +310,8 @@ pub async fn php_handler(
         (idx, w_arc, guard, pool.config.clone())
     };
 
-    // Pastikan worker hidup & ambil handle persistent keep-alive UDS stream dalam 1x lock
-    let (socket_path, ipc_stream) = {
+    // Pastikan worker hidup & ambil handle persistent keep-alive UDS stream + PID dalam 1x lock
+    let (socket_path, ipc_stream, timed_out_pid) = {
         let mut worker = worker_arc.lock().await;
         if let Err(e) = worker.ensure_running(&pool_config).await {
             drop(in_flight_guard);
@@ -329,7 +329,7 @@ pub async fn php_handler(
                 Html(format!("<h1>500 Error</h1><p>Failed to start worker: {}</p>", e)),
             ).into_response();
         }
-        (worker.socket_path.clone(), worker.ipc_stream.clone())
+        (worker.socket_path.clone(), worker.ipc_stream.clone(), worker.pid)
     };
 
     // WRAP DENGAN TIMEOUT (gunakan timeout dari pool yang dipilih)
@@ -486,6 +486,9 @@ pub async fn php_handler(
             let pool_for_log = pool_name.clone();
             tokio::spawn(async move {
                 let mut worker = worker_for_recycle.lock().await;
+                if timed_out_pid.is_some() && worker.pid != timed_out_pid {
+                    return;
+                }
                 println!(
                     "[Timeout] Gracefully recycling timed-out worker #{} in pool '{}'...",
                     worker_index, pool_for_log

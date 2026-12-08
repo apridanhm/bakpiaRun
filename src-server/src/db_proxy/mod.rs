@@ -90,14 +90,24 @@ impl SessionState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum TxIntent {
     Begin,
     CommitOrRollback,
     SetAutocommitOff,
     SetAutocommitOn,
     PinSession,
+    UseDatabase(String),
     Normal,
+}
+
+fn extract_use_db_name(trimmed_sql: &str) -> String {
+    let rest = trimmed_sql.get(3..).unwrap_or("").trim_start();
+    let before_semi = rest.split(';').next().unwrap_or(rest).trim();
+    before_semi
+        .trim_matches(|c: char| c == '`' || c == '"' || c == '\'')
+        .trim()
+        .to_string()
 }
 
 fn classify_sql_intent(sql: &str) -> TxIntent {
@@ -139,14 +149,35 @@ fn classify_sql_intent(sql: &str) -> TxIntent {
         }
     }
 
+    if upper.starts_with("USE ") || upper.starts_with("USE\t") || upper.starts_with("USE`") {
+        return TxIntent::UseDatabase(extract_use_db_name(trimmed));
+    }
+
     if upper.starts_with("LOCK TABLES")
         || upper.starts_with("CREATE TEMPORARY TABLE")
-        || upper.starts_with("USE ")
     {
         return TxIntent::PinSession;
     }
 
     TxIntent::Normal
+}
+
+async fn acquire_backend_conn(
+    pool: &Pool,
+    session: &mut SessionState,
+) -> Result<Conn, (u16, [u8; 5], String)> {
+    if let Some(c) = session.pinned_conn.take() {
+        return Ok(c);
+    }
+    match tokio::time::timeout(std::time::Duration::from_secs(15), pool.get_conn()).await {
+        Ok(Ok(c)) => Ok(c),
+        Ok(Err(e)) => Err(extract_mysql_error(&e)),
+        Err(_) => Err((
+            1205,
+            *b"HY000",
+            "DB Proxy connection pool timeout (all backend connections busy)".to_string(),
+        )),
+    }
 }
 
 fn count_wire_packets(buf: &[u8]) -> u8 {
@@ -370,25 +401,21 @@ impl DbProxy {
                             .chars()
                             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
                     if valid_ident {
-                        // Execute real `USE \`db\`` on a pinned backend connection so schema switch actually takes effect!
-                        let mut conn: Conn = match session.pinned_conn.take() {
-                            Some(c) => c,
-                            None => match pool.get_conn().await {
-                                Ok(c) => c,
-                                Err(e) => {
-                                    let (code, state, msg) = extract_mysql_error(&e);
-                                    socket
-                                        .write_all(&build_error_packet(
-                                            seq_id.wrapping_add(1),
-                                            code,
-                                            &state,
-                                            &msg,
-                                        ))
-                                        .await?;
-                                    socket.flush().await?;
-                                    continue;
-                                }
-                            },
+                        // Execute real `USE \`db\`` on a backend connection, only pinning if switching away from default_db
+                        let mut conn: Conn = match acquire_backend_conn(&pool, &mut session).await {
+                            Ok(c) => c,
+                            Err((code, state, msg)) => {
+                                socket
+                                    .write_all(&build_error_packet(
+                                        seq_id.wrapping_add(1),
+                                        code,
+                                        &state,
+                                        &msg,
+                                    ))
+                                    .await?;
+                                socket.flush().await?;
+                                continue;
+                            }
                         };
                         match conn.query_drop(format!("USE `{}`", db_name)).await {
                             Ok(_) => {
@@ -524,34 +551,34 @@ impl DbProxy {
         }
 
         // Acquire either the session's pinned connection or a pooled connection
-        let mut conn: Conn = match session.pinned_conn.take() {
-            Some(c) => c,
-            None => match pool.get_conn().await {
-                Ok(c) => c,
-                Err(e) => {
-                    let (code, state, msg) = extract_mysql_error(&e);
-                    socket
-                        .write_all(&build_error_packet(seq_id.wrapping_add(1), code, &state, &msg))
-                        .await?;
-                    socket.flush().await?;
-                    return Ok(());
-                }
-            },
+        let mut conn: Conn = match acquire_backend_conn(pool, session).await {
+            Ok(c) => c,
+            Err((code, state, msg)) => {
+                socket
+                    .write_all(&build_error_packet(seq_id.wrapping_add(1), code, &state, &msg))
+                    .await?;
+                socket.flush().await?;
+                return Ok(());
+            }
         };
 
         let mut io_broken = false;
         {
             let query_res = conn.query_iter(query.as_str()).await;
 
-            // Update post-execution transaction state
+            // Update post-execution transaction / database-switch state
             if query_res.is_ok() {
-                match intent {
+                match &intent {
                     TxIntent::CommitOrRollback => {
                         session.in_explicit_tx = false;
                     }
                     TxIntent::SetAutocommitOn => {
                         session.autocommit_disabled = false;
                         session.in_explicit_tx = false;
+                    }
+                    TxIntent::UseDatabase(target_db) => {
+                        session.db_switched =
+                            !target_db.is_empty() && target_db != &session.default_db;
                     }
                     _ => {}
                 }
@@ -648,19 +675,15 @@ impl DbProxy {
 
         // Prepare directly on backend via mysql_async to validate SQL syntax and obtain
         // exact parameter count & result column metadata (immune to '?' inside string literals!)
-        let mut conn: Conn = match session.pinned_conn.take() {
-            Some(c) => c,
-            None => match pool.get_conn().await {
-                Ok(c) => c,
-                Err(e) => {
-                    let (code, state, msg) = extract_mysql_error(&e);
-                    socket
-                        .write_all(&build_error_packet(seq_id.wrapping_add(1), code, &state, &msg))
-                        .await?;
-                    socket.flush().await?;
-                    return Ok(());
-                }
-            },
+        let mut conn: Conn = match acquire_backend_conn(pool, session).await {
+            Ok(c) => c,
+            Err((code, state, msg)) => {
+                socket
+                    .write_all(&build_error_packet(seq_id.wrapping_add(1), code, &state, &msg))
+                    .await?;
+                socket.flush().await?;
+                return Ok(());
+            }
         };
 
         let backend_stmt = match conn.prep(query.as_str()).await {
@@ -833,19 +856,15 @@ impl DbProxy {
         }
 
         // Acquire session-pinned or pooled connection and execute natively via binary protocol (100% SQLi-safe!)
-        let mut conn: Conn = match session.pinned_conn.take() {
-            Some(c) => c,
-            None => match pool.get_conn().await {
-                Ok(c) => c,
-                Err(e) => {
-                    let (code, state, msg) = extract_mysql_error(&e);
-                    socket
-                        .write_all(&build_error_packet(seq_id.wrapping_add(1), code, &state, &msg))
-                        .await?;
-                    socket.flush().await?;
-                    return Ok(());
-                }
-            },
+        let mut conn: Conn = match acquire_backend_conn(pool, session).await {
+            Ok(c) => c,
+            Err((code, state, msg)) => {
+                socket
+                    .write_all(&build_error_packet(seq_id.wrapping_add(1), code, &state, &msg))
+                    .await?;
+                socket.flush().await?;
+                return Ok(());
+            }
         };
 
         let mysql_params = if param_values.is_empty() {
@@ -858,13 +877,17 @@ impl DbProxy {
         {
             let exec_res = conn.exec_iter(query.as_str(), mysql_params).await;
             if exec_res.is_ok() {
-                match intent {
+                match &intent {
                     TxIntent::CommitOrRollback => {
                         session.in_explicit_tx = false;
                     }
                     TxIntent::SetAutocommitOn => {
                         session.autocommit_disabled = false;
                         session.in_explicit_tx = false;
+                    }
+                    TxIntent::UseDatabase(target_db) => {
+                        session.db_switched =
+                            !target_db.is_empty() && target_db != &session.default_db;
                     }
                     _ => {}
                 }
@@ -994,5 +1017,32 @@ impl DbProxy {
             .await?;
         socket.flush().await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_classify_sql_intent_use_and_transactions() {
+        assert_eq!(
+            classify_sql_intent("use `bakpiarun_db`;"),
+            TxIntent::UseDatabase("bakpiarun_db".to_string())
+        );
+        assert_eq!(
+            classify_sql_intent("USE analytics_db"),
+            TxIntent::UseDatabase("analytics_db".to_string())
+        );
+        assert_eq!(
+            classify_sql_intent("SET NAMES 'utf8mb4' COLLATE 'utf8mb4_unicode_ci'"),
+            TxIntent::Normal
+        );
+        assert_eq!(classify_sql_intent("BEGIN"), TxIntent::Begin);
+        assert_eq!(classify_sql_intent("COMMIT"), TxIntent::CommitOrRollback);
+        assert_eq!(
+            classify_sql_intent("SET autocommit = 0"),
+            TxIntent::SetAutocommitOff
+        );
     }
 }
