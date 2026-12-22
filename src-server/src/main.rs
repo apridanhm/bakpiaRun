@@ -27,7 +27,7 @@ use handlers::{php_handler, health_handler, metrics_handler, reload_handler};
 use logger::Logger;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::RwLock;
 use axum::routing::{any, get, post};
 use axum::Router;
 use rate_limiter::RateLimiter;
@@ -122,7 +122,7 @@ async fn main() {
     // Initialize Pool Manager
     println!("Initializing Pool Manager...");
     let pool_manager = PoolManager::new(&config).await;
-    let pool_manager = Arc::new(Mutex::new(pool_manager));
+    let pool_manager = Arc::new(RwLock::new(pool_manager));
 
     let metrics = Metrics::new(config.php.worker_count);
 
@@ -170,9 +170,9 @@ async fn main() {
     }
 
     let state = AppState {
-        config: Arc::new(Mutex::new(config.clone())),
+        config: Arc::new(RwLock::new(Arc::new(config.clone()))),
         pool_manager: pool_manager.clone(),
-        metrics: Arc::new(Mutex::new(metrics)),
+        metrics: Arc::new(metrics),
         logger: Arc::new(logger),
         rate_limiter: Arc::new(rate_limiter),
         queue: job_queue.clone(),
@@ -194,28 +194,30 @@ async fn main() {
         .route("/", any(php_handler))
         .route("/*path", any(php_handler));
 
-    // Add admin routes with authentication
+    // Add admin routes with authentication (reads live token from AppState)
     if config.queue.enabled {
-        // Queue routes + admin routes with auth
         let admin_routes = Router::new()
             .route("/health", get(health_handler))
             .route("/metrics", get(metrics_handler))
             .route("/reload", get(reload_handler))
             .route("/api/queue/submit", post(handlers::submit_job))
             .route("/api/queue/status/:id", get(handlers::get_job_status))
-            //.layer(middleware::from_fn(admin_auth_middleware));
-            .layer(axum_middleware::from_fn(admin_auth_middleware));
-        
+            .layer(axum_middleware::from_fn_with_state(
+                state.clone(),
+                admin_auth_middleware,
+            ));
+
         app = app.merge(admin_routes);
         println!("Queue API routes registered WITH authentication");
     } else {
-        // Admin routes only (queue disabled)
         let admin_routes = Router::new()
             .route("/health", get(health_handler))
             .route("/metrics", get(metrics_handler))
             .route("/reload", get(reload_handler))
-            //.layer(middleware::from_fn(admin_auth_middleware));
-            .layer(axum_middleware::from_fn(admin_auth_middleware));
+            .layer(axum_middleware::from_fn_with_state(
+                state.clone(),
+                admin_auth_middleware,
+            ));
         app = app.merge(admin_routes);
         println!("Queue API routes DISABLED");
     }
@@ -351,8 +353,8 @@ async fn main() {
             println!("[Reload] Config reloaded successfully");
             
             {
-                let mut config = state_for_reload.config.lock().await;
-                *config = new_config.clone();
+                let mut config = state_for_reload.config.write().await;
+                *config = Arc::new(new_config.clone());
             }
 
             state_for_reload
@@ -369,7 +371,7 @@ async fn main() {
             }
             
             let pools_snapshot = {
-                let mut pm = state_for_reload.pool_manager.lock().await;
+                let mut pm = state_for_reload.pool_manager.write().await;
                 pm.update_routing_table(&new_config);
                 pm.pools
                     .iter()
@@ -384,8 +386,7 @@ async fn main() {
                 } else {
                     new_config.clone()
                 };
-                let mut pool = pool_arc.lock().await;
-                if let Err(e) = pool.reload(&pool_specific_config).await {
+                if let Err(e) = worker_pool::WorkerPool::reload_pool(&pool_arc, &pool_specific_config).await {
                     eprintln!("[Reload] Failed to reload pool '{}': {}", name, e);
                 }
             }
@@ -443,7 +444,7 @@ async fn main() {
                 .await
             {
                 eprintln!("❌ HTTPS server failed on {}: {}", https_addr, e);
-                let pm = pool_manager_for_https.lock().await;
+                let pm = pool_manager_for_https.read().await;
                 pm.stop_all().await;
                 std::process::exit(1);
             }
@@ -461,14 +462,14 @@ async fn main() {
     .await
     {
         eprintln!("❌ HTTP server failed: {}", e);
-        let pm = state.pool_manager.lock().await;
+        let pm = state.pool_manager.read().await;
         pm.stop_all().await;
         std::process::exit(1);
     }
 
     // Stop all PHP workers cleanly after HTTP & HTTPS servers finish draining in-flight requests
     println!("[Server] Active HTTP connections drained. Stopping PHP worker pools...");
-    let pm = state.pool_manager.lock().await;
+    let pm = state.pool_manager.read().await;
     pm.stop_all().await;
     println!("[Server] Shutdown complete.");
 }

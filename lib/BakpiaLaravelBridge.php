@@ -109,9 +109,8 @@ class BakpiaLaravelBridge
 
         $this->kernel->terminate($illuminateReq, $response);
 
-        if (method_exists($this->app, 'forgetScopedInstances')) {
-            $this->app->forgetScopedInstances();
-        }
+        // Bersihkan state stateful antar-request (serupa Laravel Octane) agar tidak bocor antar user
+        $this->flushRequestState();
 
         return [
             'status'  => $status,
@@ -119,5 +118,54 @@ class BakpiaLaravelBridge
             'cookies' => $outCookies,
             'body'    => $body,
         ];
+    }
+
+    private function flushRequestState(): void
+    {
+        if (method_exists($this->app, 'forgetScopedInstances')) {
+            $this->app->forgetScopedInstances();
+        }
+
+        if (method_exists($this->app, 'resolved')) {
+            if ($this->app->resolved('auth')) {
+                $auth = $this->app->make('auth');
+                if (is_object($auth) && method_exists($auth, 'forgetGuards')) {
+                    $auth->forgetGuards();
+                }
+            }
+
+            if ($this->app->resolved('cookie')) {
+                $cookie = $this->app->make('cookie');
+                if (is_object($cookie) && method_exists($cookie, 'flushQueuedCookies')) {
+                    $cookie->flushQueuedCookies();
+                }
+            }
+
+            if ($this->app->resolved('db')) {
+                $db = $this->app->make('db');
+                if (is_object($db) && method_exists($db, 'getConnections')) {
+                    foreach ($db->getConnections() as $connection) {
+                        if (is_object($connection) && method_exists($connection, 'logging') && $connection->logging()) {
+                            if (method_exists($connection, 'flushQueryLog')) {
+                                $connection->flushQueryLog();
+                            }
+                        }
+                    }
+                }
+            }
+
+            if ($this->app->resolved('view')) {
+                $view = $this->app->make('view');
+                if (is_object($view) && method_exists($view, 'flushState')) {
+                    $view->flushState();
+                }
+            }
+        }
+
+        if (class_exists(\Illuminate\Support\Facades\Facade::class)) {
+            \Illuminate\Support\Facades\Facade::clearResolvedInstance('request');
+            \Illuminate\Support\Facades\Facade::clearResolvedInstance('auth');
+            \Illuminate\Support\Facades\Facade::clearResolvedInstance('url');
+        }
     }
 }

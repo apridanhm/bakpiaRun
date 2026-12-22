@@ -1,14 +1,14 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::RwLock;
 
 use crate::config::Config;
-use crate::metrics::Metrics;
 use crate::logger::Logger;
-use crate::rate_limiter::RateLimiter;
+use crate::metrics::Metrics;
 use crate::pool_manager::PoolManager;
 use crate::queue::JobQueue;
+use crate::rate_limiter::RateLimiter;
 
 #[derive(Debug, Serialize)]
 pub struct PhpRequest {
@@ -23,6 +23,7 @@ pub struct PhpRequest {
     pub body: String,
     pub content_type: String,
     pub content_length: String,
+    pub remote_addr: String,
     pub files: HashMap<String, Vec<FileInfo>>,
 }
 
@@ -47,7 +48,9 @@ pub struct PhpResponse {
     pub cookies: Vec<String>,
 }
 
-fn deserialize_headers_map_or_seq<'de, D>(deserializer: D) -> Result<HashMap<String, String>, D::Error>
+fn deserialize_headers_map_or_seq<'de, D>(
+    deserializer: D,
+) -> Result<HashMap<String, String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -66,11 +69,10 @@ where
 
 #[derive(Clone)]
 pub struct AppState {
-    pub config: Arc<Mutex<Config>>,
-    pub pool_manager: Arc<Mutex<PoolManager>>,
-    pub metrics: Arc<Mutex<Metrics>>,
+    pub config: Arc<RwLock<Arc<Config>>>,
+    pub pool_manager: Arc<RwLock<PoolManager>>,
+    pub metrics: Arc<Metrics>,
     pub logger: Arc<Logger>,
     pub rate_limiter: Arc<RateLimiter>,
-    //pub queue: Arc<JobQueue>,
-    pub queue: Option<Arc<JobQueue>>, 
+    pub queue: Option<Arc<JobQueue>>,
 }

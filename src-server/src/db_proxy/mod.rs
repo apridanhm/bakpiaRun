@@ -180,18 +180,6 @@ async fn acquire_backend_conn(
     }
 }
 
-fn count_wire_packets(buf: &[u8]) -> u8 {
-    let mut offset = 0usize;
-    let mut count = 0u8;
-    while offset + 4 <= buf.len() {
-        let pkt_len =
-            (buf[offset] as usize) | ((buf[offset + 1] as usize) << 8) | ((buf[offset + 2] as usize) << 16);
-        count = count.wrapping_add(1);
-        offset += 4 + pkt_len;
-    }
-    count.max(1)
-}
-
 fn extract_mysql_error(err: &mysql_async::Error) -> (u16, [u8; 5], String) {
     match err {
         mysql_async::Error::Server(srv) => {
@@ -236,7 +224,9 @@ impl DbProxy {
         )
         .unwrap_or_default();
         let pool_opts = PoolOpts::default().with_constraints(constraints);
-        let builder = OptsBuilder::from_opts(opts).pool_opts(pool_opts);
+        let builder = OptsBuilder::from_opts(opts)
+            .pool_opts(pool_opts)
+            .stmt_cache_size(128);
         let pool = Pool::new(builder);
 
         let mut server_version = db_config.spoof_version.clone();
@@ -541,6 +531,11 @@ impl DbProxy {
         }
 
         let intent = classify_sql_intent(&query);
+        let prev_flags = (
+            session.in_explicit_tx,
+            session.autocommit_disabled,
+            session.session_pinned,
+        );
 
         // Update pre-execution pinning intent
         match intent {
@@ -554,6 +549,9 @@ impl DbProxy {
         let mut conn: Conn = match acquire_backend_conn(pool, session).await {
             Ok(c) => c,
             Err((code, state, msg)) => {
+                session.in_explicit_tx = prev_flags.0;
+                session.autocommit_disabled = prev_flags.1;
+                session.session_pinned = prev_flags.2;
                 socket
                     .write_all(&build_error_packet(seq_id.wrapping_add(1), code, &state, &msg))
                     .await?;
@@ -566,7 +564,7 @@ impl DbProxy {
         {
             let query_res = conn.query_iter(query.as_str()).await;
 
-            // Update post-execution transaction / database-switch state
+            // Update post-execution transaction / database-switch state (restore on error)
             if query_res.is_ok() {
                 match &intent {
                     TxIntent::CommitOrRollback => {
@@ -582,6 +580,10 @@ impl DbProxy {
                     }
                     _ => {}
                 }
+            } else {
+                session.in_explicit_tx = prev_flags.0;
+                session.autocommit_disabled = prev_flags.1;
+                session.session_pinned = prev_flags.2;
             }
 
             let status_flags = session.status_flags();
@@ -595,7 +597,7 @@ impl DbProxy {
                         .unwrap_or_default();
 
                     if !columns.is_empty() {
-                        let mut write_buf = Vec::with_capacity(8192);
+                        let mut write_buf = Vec::with_capacity(16384);
                         write_buf.extend_from_slice(&build_lenenc_int_packet(
                             current_seq,
                             columns.len() as u64,
@@ -611,11 +613,17 @@ impl DbProxy {
                         write_buf.extend_from_slice(&build_eof_packet(current_seq, status_flags));
                         current_seq = current_seq.wrapping_add(1);
 
+                        let mut row_scratch = Vec::with_capacity(256);
+                        let mut fmt_buf = Vec::with_capacity(64);
                         while let Some(row) = result.next().await? {
                             let values = row.unwrap();
-                            let row_pkt = build_text_row_packet(current_seq, &values);
-                            current_seq = current_seq.wrapping_add(count_wire_packets(&row_pkt));
-                            write_buf.extend_from_slice(&row_pkt);
+                            append_text_row_packet(
+                                &mut write_buf,
+                                &mut current_seq,
+                                &values,
+                                &mut row_scratch,
+                                &mut fmt_buf,
+                            );
 
                             if write_buf.len() >= 65536 {
                                 socket.write_all(&write_buf).await?;
@@ -848,6 +856,11 @@ impl DbProxy {
         }
 
         let intent = classify_sql_intent(&query);
+        let prev_flags = (
+            session.in_explicit_tx,
+            session.autocommit_disabled,
+            session.session_pinned,
+        );
         match intent {
             TxIntent::Begin => session.in_explicit_tx = true,
             TxIntent::SetAutocommitOff => session.autocommit_disabled = true,
@@ -859,6 +872,9 @@ impl DbProxy {
         let mut conn: Conn = match acquire_backend_conn(pool, session).await {
             Ok(c) => c,
             Err((code, state, msg)) => {
+                session.in_explicit_tx = prev_flags.0;
+                session.autocommit_disabled = prev_flags.1;
+                session.session_pinned = prev_flags.2;
                 socket
                     .write_all(&build_error_packet(seq_id.wrapping_add(1), code, &state, &msg))
                     .await?;
@@ -891,6 +907,10 @@ impl DbProxy {
                     }
                     _ => {}
                 }
+            } else {
+                session.in_explicit_tx = prev_flags.0;
+                session.autocommit_disabled = prev_flags.1;
+                session.session_pinned = prev_flags.2;
             }
             let status_flags = session.status_flags();
             match exec_res {
@@ -902,7 +922,7 @@ impl DbProxy {
                         .unwrap_or_default();
 
                     if !columns.is_empty() {
-                        let mut write_buf = Vec::with_capacity(8192);
+                        let mut write_buf = Vec::with_capacity(16384);
                         write_buf.extend_from_slice(&build_lenenc_int_packet(
                             current_seq,
                             columns.len() as u64,
@@ -918,15 +938,18 @@ impl DbProxy {
                         write_buf.extend_from_slice(&build_eof_packet(current_seq, status_flags));
                         current_seq = current_seq.wrapping_add(1);
 
+                        let mut row_scratch = Vec::with_capacity(256);
+                        let mut fmt_buf = Vec::with_capacity(64);
                         while let Some(row) = result.next().await? {
                             let values = row.unwrap();
-                            let row_pkt = build_binary_row_packet(
-                                current_seq,
+                            append_binary_row_packet(
+                                &mut write_buf,
+                                &mut current_seq,
                                 &columns,
                                 &values,
+                                &mut row_scratch,
+                                &mut fmt_buf,
                             );
-                            current_seq = current_seq.wrapping_add(count_wire_packets(&row_pkt));
-                            write_buf.extend_from_slice(&row_pkt);
 
                             if write_buf.len() >= 65536 {
                                 socket.write_all(&write_buf).await?;

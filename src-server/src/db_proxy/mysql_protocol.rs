@@ -21,31 +21,39 @@ pub const COM_RESET_CONNECTION: u8 = 0x1F;
 // Basic Framing & Length-Encoded Primitives
 // =====================================================================
 
-pub fn lenenc_int(val: u64) -> Vec<u8> {
+pub fn append_lenenc_int(out: &mut Vec<u8>, val: u64) {
     if val < 251 {
-        vec![val as u8]
+        out.push(val as u8);
     } else if val < 65_536 {
-        vec![0xfc, val as u8, (val >> 8) as u8]
+        out.push(0xfc);
+        out.extend_from_slice(&(val as u16).to_le_bytes());
     } else if val < 16_777_216 {
-        vec![0xfd, val as u8, (val >> 8) as u8, (val >> 16) as u8]
+        out.push(0xfd);
+        out.push((val & 0xff) as u8);
+        out.push(((val >> 8) & 0xff) as u8);
+        out.push(((val >> 16) & 0xff) as u8);
     } else {
-        vec![
-            0xfe,
-            val as u8,
-            (val >> 8) as u8,
-            (val >> 16) as u8,
-            (val >> 24) as u8,
-            (val >> 32) as u8,
-            (val >> 40) as u8,
-            (val >> 48) as u8,
-            (val >> 56) as u8,
-        ]
+        out.push(0xfe);
+        out.extend_from_slice(&val.to_le_bytes());
     }
 }
 
+pub fn append_lenenc_str(out: &mut Vec<u8>, data: &[u8]) {
+    append_lenenc_int(out, data.len() as u64);
+    out.extend_from_slice(data);
+}
+
+pub fn lenenc_int(val: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(9);
+    append_lenenc_int(&mut out, val);
+    out
+}
+
+#[allow(dead_code)]
+#[allow(dead_code)]
 pub fn lenenc_str(data: &[u8]) -> Vec<u8> {
-    let mut res = lenenc_int(data.len() as u64);
-    res.extend_from_slice(data);
+    let mut res = Vec::with_capacity(9 + data.len());
+    append_lenenc_str(&mut res, data);
     res
 }
 
@@ -194,9 +202,10 @@ pub fn build_handshake_v10(conn_id: u32, scramble: &[u8; 20], version: &str) -> 
 }
 
 pub fn build_ok_packet(seq_id: u8, affected_rows: u64, last_insert_id: u64, status_flags: u16) -> Vec<u8> {
-    let mut payload = vec![0x00];
-    payload.extend_from_slice(&lenenc_int(affected_rows));
-    payload.extend_from_slice(&lenenc_int(last_insert_id));
+    let mut payload = Vec::with_capacity(24);
+    payload.push(0x00);
+    append_lenenc_int(&mut payload, affected_rows);
+    append_lenenc_int(&mut payload, last_insert_id);
     payload.extend_from_slice(&status_flags.to_le_bytes());
     payload.extend_from_slice(&[0x00, 0x00]); // warnings
     build_packet(seq_id, &payload)
@@ -230,12 +239,12 @@ pub fn build_lenenc_int_packet(seq_id: u8, val: u64) -> Vec<u8> {
 
 pub fn build_column_def_from_mysql(seq_id: u8, col: &Column) -> Vec<u8> {
     let mut payload = Vec::with_capacity(64);
-    payload.extend_from_slice(&lenenc_str(b"def"));
-    payload.extend_from_slice(&lenenc_str(&col.schema_ref()));
-    payload.extend_from_slice(&lenenc_str(&col.table_ref()));
-    payload.extend_from_slice(&lenenc_str(&col.org_table_ref()));
-    payload.extend_from_slice(&lenenc_str(&col.name_ref()));
-    payload.extend_from_slice(&lenenc_str(&col.org_name_ref()));
+    append_lenenc_str(&mut payload, b"def");
+    append_lenenc_str(&mut payload, &col.schema_ref());
+    append_lenenc_str(&mut payload, &col.table_ref());
+    append_lenenc_str(&mut payload, &col.org_table_ref());
+    append_lenenc_str(&mut payload, &col.name_ref());
+    append_lenenc_str(&mut payload, &col.org_name_ref());
     payload.push(0x0c); // length of fixed-length fields (12)
     payload.extend_from_slice(&col.character_set().to_le_bytes());
     payload.extend_from_slice(&col.column_length().to_le_bytes());
@@ -248,12 +257,12 @@ pub fn build_column_def_from_mysql(seq_id: u8, col: &Column) -> Vec<u8> {
 
 pub fn build_stmt_param_def_packet(seq_id: u8) -> Vec<u8> {
     let mut payload = Vec::with_capacity(32);
-    payload.extend_from_slice(&lenenc_str(b"def"));
-    payload.extend_from_slice(&lenenc_str(b""));
-    payload.extend_from_slice(&lenenc_str(b""));
-    payload.extend_from_slice(&lenenc_str(b""));
-    payload.extend_from_slice(&lenenc_str(b"?"));
-    payload.extend_from_slice(&lenenc_str(b""));
+    append_lenenc_str(&mut payload, b"def");
+    append_lenenc_str(&mut payload, b"");
+    append_lenenc_str(&mut payload, b"");
+    append_lenenc_str(&mut payload, b"");
+    append_lenenc_str(&mut payload, b"?");
+    append_lenenc_str(&mut payload, b"");
     payload.push(0x0c);
     payload.extend_from_slice(&0x003fu16.to_le_bytes()); // binary/general charset
     payload.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
@@ -268,79 +277,139 @@ pub fn build_stmt_param_def_packet(seq_id: u8) -> Vec<u8> {
 // Text Protocol Row Packet (COM_QUERY) — Full Date/Time/NULL/Bytes Support
 // =====================================================================
 
-pub fn format_value_as_text(val: &Value) -> Option<Vec<u8>> {
+/// Formats a `mysql_async::Value` directly into `fmt_buf` (reusing allocation across rows),
+/// returning `false` for `Value::NULL` and `true` otherwise.
+fn format_value_into(val: &Value, fmt_buf: &mut Vec<u8>) -> bool {
+    use std::io::Write;
+    fmt_buf.clear();
     match val {
-        Value::NULL => None,
-        Value::Bytes(b) => Some(b.clone()),
-        Value::Int(i) => Some(i.to_string().into_bytes()),
-        Value::UInt(u) => Some(u.to_string().into_bytes()),
-        Value::Float(f) => Some(f.to_string().into_bytes()),
-        Value::Double(d) => Some(d.to_string().into_bytes()),
+        Value::NULL => false,
+        Value::Bytes(b) => {
+            fmt_buf.extend_from_slice(b);
+            true
+        }
+        Value::Int(i) => {
+            let _ = write!(fmt_buf, "{}", i);
+            true
+        }
+        Value::UInt(u) => {
+            let _ = write!(fmt_buf, "{}", u);
+            true
+        }
+        Value::Float(f) => {
+            let _ = write!(fmt_buf, "{}", f);
+            true
+        }
+        Value::Double(d) => {
+            let _ = write!(fmt_buf, "{}", d);
+            true
+        }
         Value::Date(year, month, day, hour, min, sec, micro) => {
             if *hour == 0 && *min == 0 && *sec == 0 && *micro == 0 {
-                Some(format!("{:04}-{:02}-{:02}", year, month, day).into_bytes())
+                let _ = write!(fmt_buf, "{:04}-{:02}-{:02}", year, month, day);
             } else if *micro == 0 {
-                Some(
-                    format!(
-                        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-                        year, month, day, hour, min, sec
-                    )
-                    .into_bytes(),
-                )
+                let _ = write!(
+                    fmt_buf,
+                    "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                    year, month, day, hour, min, sec
+                );
             } else {
-                Some(
-                    format!(
-                        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:06}",
-                        year, month, day, hour, min, sec, micro
-                    )
-                    .into_bytes(),
-                )
+                let _ = write!(
+                    fmt_buf,
+                    "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:06}",
+                    year, month, day, hour, min, sec, micro
+                );
             }
+            true
         }
         Value::Time(is_neg, days, hours, mins, secs, micro) => {
             let sign = if *is_neg { "-" } else { "" };
             let total_hours = (*days) * 24 + (*hours as u32);
             if *micro == 0 {
-                Some(format!("{}{:02}:{:02}:{:02}", sign, total_hours, mins, secs).into_bytes())
+                let _ = write!(fmt_buf, "{}{:02}:{:02}:{:02}", sign, total_hours, mins, secs);
             } else {
-                Some(
-                    format!(
-                        "{}{:02}:{:02}:{:02}.{:06}",
-                        sign, total_hours, mins, secs, micro
-                    )
-                    .into_bytes(),
-                )
+                let _ = write!(
+                    fmt_buf,
+                    "{}{:02}:{:02}:{:02}.{:06}",
+                    sign, total_hours, mins, secs, micro
+                );
             }
+            true
         }
     }
 }
 
-pub fn build_text_row_packet(seq_id: u8, values: &[Value]) -> Vec<u8> {
-    let mut payload = Vec::new();
+#[allow(dead_code)]
+pub fn format_value_as_text(val: &Value) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    if format_value_into(val, &mut buf) {
+        Some(buf)
+    } else {
+        None
+    }
+}
+
+/// Zero-alloc text row writer: encodes all columns into reusable `scratch` and appends framed
+/// packet(s) straight to `out`, advancing `seq_id`.
+pub fn append_text_row_packet(
+    out: &mut Vec<u8>,
+    seq_id: &mut u8,
+    values: &[Value],
+    scratch: &mut Vec<u8>,
+    fmt_buf: &mut Vec<u8>,
+) {
+    scratch.clear();
     for val in values {
-        match format_value_as_text(val) {
-            None => payload.push(0xfb), // NULL in MySQL Text Resultset
-            Some(bytes) => payload.extend_from_slice(&lenenc_str(&bytes)),
+        match val {
+            Value::NULL => scratch.push(0xfb),
+            Value::Bytes(b) => append_lenenc_str(scratch, b),
+            other => {
+                if format_value_into(other, fmt_buf) {
+                    append_lenenc_str(scratch, fmt_buf);
+                } else {
+                    scratch.push(0xfb);
+                }
+            }
         }
     }
-    build_packet(seq_id, &payload)
+    append_mysql_packet(out, seq_id, scratch);
+}
+
+#[allow(dead_code)]
+pub fn build_text_row_packet(mut seq_id: u8, values: &[Value]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut scratch = Vec::new();
+    let mut fmt_buf = Vec::new();
+    append_text_row_packet(&mut out, &mut seq_id, values, &mut scratch, &mut fmt_buf);
+    out
 }
 
 // =====================================================================
 // Binary Protocol Row Packet (COM_STMT_EXECUTE) — Exact ColumnType Matching
 // =====================================================================
 
-pub fn build_binary_row_packet(seq_id: u8, columns: &[Column], values: &[Value]) -> Vec<u8> {
+/// Zero-alloc binary row writer: builds header, NULL bitmap (+2 offset), and column payloads
+/// directly inside reusable `scratch`, then appends framed packet(s) to `out`.
+pub fn append_binary_row_packet(
+    out: &mut Vec<u8>,
+    seq_id: &mut u8,
+    columns: &[Column],
+    values: &[Value],
+    scratch: &mut Vec<u8>,
+    fmt_buf: &mut Vec<u8>,
+) {
     let col_count = columns.len();
     let null_bitmap_len = (col_count + 7 + 2) / 8;
-    let mut null_bitmap = vec![0u8; null_bitmap_len];
-    let mut row_bytes = Vec::new();
+
+    scratch.clear();
+    scratch.push(0x00); // Binary row packet header
+    scratch.resize(1 + null_bitmap_len, 0u8);
 
     for i in 0..col_count {
         let val = values.get(i).unwrap_or(&Value::NULL);
         if matches!(val, Value::NULL) {
             let bit_pos = i + 2;
-            null_bitmap[bit_pos / 8] |= 1u8 << (bit_pos % 8);
+            scratch[1 + (bit_pos / 8)] |= 1u8 << (bit_pos % 8);
             continue;
         }
 
@@ -348,14 +417,19 @@ pub fn build_binary_row_packet(seq_id: u8, columns: &[Column], values: &[Value])
         let col_type = col.column_type();
         let is_unsigned = col.flags().contains(ColumnFlags::UNSIGNED_FLAG);
 
-        encode_binary_column_value(&mut row_bytes, col_type, is_unsigned, val);
+        encode_binary_column_value(scratch, col_type, is_unsigned, val, fmt_buf);
     }
 
-    let mut payload = Vec::with_capacity(1 + null_bitmap.len() + row_bytes.len());
-    payload.push(0x00); // Binary row packet header
-    payload.extend_from_slice(&null_bitmap);
-    payload.extend_from_slice(&row_bytes);
-    build_packet(seq_id, &payload)
+    append_mysql_packet(out, seq_id, scratch);
+}
+
+#[allow(dead_code)]
+pub fn build_binary_row_packet(mut seq_id: u8, columns: &[Column], values: &[Value]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut scratch = Vec::new();
+    let mut fmt_buf = Vec::new();
+    append_binary_row_packet(&mut out, &mut seq_id, columns, values, &mut scratch, &mut fmt_buf);
+    out
 }
 
 fn value_as_i64(val: &Value) -> i64 {
@@ -391,6 +465,7 @@ fn encode_binary_column_value(
     col_type: ColumnType,
     is_unsigned: bool,
     val: &Value,
+    fmt_buf: &mut Vec<u8>,
 ) {
     match col_type {
         ColumnType::MYSQL_TYPE_TINY => {
@@ -479,8 +554,8 @@ fn encode_binary_column_value(
                 }
             }
             _ => {
-                let text = format_value_as_text(val).unwrap_or_default();
-                out.extend_from_slice(&lenenc_str(&text));
+                format_value_into(val, fmt_buf);
+                append_lenenc_str(out, fmt_buf);
             }
         },
         ColumnType::MYSQL_TYPE_TIME | ColumnType::MYSQL_TYPE_TIME2 => match val {
@@ -505,14 +580,18 @@ fn encode_binary_column_value(
                 }
             }
             _ => {
-                let text = format_value_as_text(val).unwrap_or_default();
-                out.extend_from_slice(&lenenc_str(&text));
+                format_value_into(val, fmt_buf);
+                append_lenenc_str(out, fmt_buf);
             }
         },
         _ => {
             // VARCHAR, VAR_STRING, STRING, DECIMAL, NEWDECIMAL, BLOB, JSON, ENUM, SET, BIT
-            let bytes = format_value_as_text(val).unwrap_or_default();
-            out.extend_from_slice(&lenenc_str(&bytes));
+            if let Value::Bytes(b) = val {
+                append_lenenc_str(out, b);
+            } else {
+                format_value_into(val, fmt_buf);
+                append_lenenc_str(out, fmt_buf);
+            }
         }
     }
 }
@@ -774,6 +853,22 @@ mod tests {
             format_value_as_text(&dt),
             Some(b"2026-11-23 14:05:09".to_vec())
         );
+    }
+
+    #[test]
+    fn test_append_text_row_packet_zero_alloc_matches_format() {
+        let mut out = Vec::new();
+        let mut seq = 3u8;
+        let mut scratch = Vec::new();
+        let mut fmt_buf = Vec::new();
+        let row = vec![
+            Value::Int(42),
+            Value::NULL,
+            Value::Bytes(b"bakpia".to_vec()),
+        ];
+        append_text_row_packet(&mut out, &mut seq, &row, &mut scratch, &mut fmt_buf);
+        assert_eq!(seq, 4);
+        assert_eq!(out, build_text_row_packet(3, &row));
     }
 
     #[test]

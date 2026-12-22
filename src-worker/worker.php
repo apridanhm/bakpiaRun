@@ -176,10 +176,11 @@ $frontIndexPath = realpath($docroot . '/index.php') ?: ($docroot . '/index.php')
 $projectRoot = dirname($docroot);
 
 // Deteksi 1x di awal (0% overhead di hot-path jika bukan Laravel!)
+// Menggunakan `@is_file` agar tidak memunculkan warning saat `open_basedir` mengunci folder induk non-Laravel
 $laravelBridge = null;
-$isLaravelApp = is_file($projectRoot . '/artisan')
-    && is_file($projectRoot . '/vendor/autoload.php')
-    && is_file($projectRoot . '/bootstrap/app.php');
+$isLaravelApp = @is_file($projectRoot . '/artisan')
+    && @is_file($projectRoot . '/vendor/autoload.php')
+    && @is_file($projectRoot . '/bootstrap/app.php');
 
 if ($isLaravelApp) {
     $bridgeFile = __DIR__ . '/../lib/BakpiaLaravelBridge.php';
@@ -191,6 +192,9 @@ if ($isLaravelApp) {
 }
 
 bakpia_log("[PHP Worker] Listening on unix://{$socketPath} (PID: " . getmypid() . ")");
+
+$baseMemory = null;
+$gcRequestTick = 0;
 
 while ($running) {
     try {
@@ -291,6 +295,7 @@ while ($running) {
             $hostParts = explode(':', $hostHeader);
             $serverName = $hostParts[0] ?: $defaultServerHost;
             $serverPort = $hostParts[1] ?? $defaultServerPort;
+            $remoteAddr = (string)($request['remote_addr'] ?? '127.0.0.1');
             $rawBody = (string)($request['body'] ?? '');
             $GLOBALS['__BAKPIARUN_RAW_BODY'] = $rawBody;
 
@@ -300,6 +305,7 @@ while ($running) {
                 'SERVER_NAME'        => $serverName,
                 'SERVER_PORT'        => $serverPort,
                 'SERVER_PROTOCOL'    => 'HTTP/1.1',
+                'REMOTE_ADDR'        => $remoteAddr,
                 'HTTP_HOST'          => $hostHeader,
                 'SCRIPT_NAME'        => $scriptName,
                 'PHP_SELF'           => $scriptName,
@@ -457,7 +463,7 @@ while ($running) {
                 }
             }
 
-            // Rekam peak memory, bersihkan state request, & kembalikan chunk besar (>8MB) ke kernel
+            // Rekam peak memory, bersihkan state request, & jalankan GC hanya jika ada lonjakan > 8 MB di atas baseline framework
             $peakMemory = memory_get_peak_usage(true);
             $_GET = $_POST = $_COOKIE = $_REQUEST = $_FILES = [];
             $GLOBALS['__BAKPIARUN_HEADERS'] = [];
@@ -465,13 +471,24 @@ while ($running) {
             $GLOBALS['__BAKPIARUN_RAW_BODY'] = '';
             unset($rawBody);
 
-            if (memory_get_usage(true) > 8388608) {
+            $currentMemory = memory_get_usage(true);
+            if ($baseMemory === null) {
+                // Catat baseline RAM setelah request pertama (mis. setelah Laravel selesai boot di memori), dibatasi maks 32 MB
+                $baseMemory = min($currentMemory, 33554432);
+            }
+            $gcRequestTick++;
+
+            if (($currentMemory - $baseMemory) > 8388608 || ($gcRequestTick % 250 === 0 && $currentMemory > $baseMemory)) {
                 gc_collect_cycles();
                 if (function_exists('gc_mem_caches')) {
                     gc_mem_caches();
                 }
+                $currentMemory = memory_get_usage(true);
+            } elseif (($peakMemory - $baseMemory) > 16777216 && function_exists('gc_mem_caches')) {
+                // Kembalikan arena alokasi sementara dari request berat ke OS tanpa memicu full cycle GC
+                gc_mem_caches();
+                $currentMemory = memory_get_usage(true);
             }
-            $currentMemory = memory_get_usage(true);
 
             // 5. Kirim response JSON utuh melalui persistent UDS stream
             $responsePayloadData = [
@@ -503,7 +520,10 @@ while ($running) {
             $offset = 0;
             $writeFailed = false;
             while ($offset < $totalLen) {
-                $written = @fwrite($client, substr($responsePayload, $offset));
+                $chunk = ($offset === 0 && $totalLen <= 262144)
+                    ? $responsePayload
+                    : substr($responsePayload, $offset, 65536);
+                $written = @fwrite($client, $chunk);
                 if ($written === false || $written === 0) {
                     $writeFailed = true;
                     break;

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
@@ -34,12 +35,14 @@ struct RateLimiterState {
 }
 
 pub struct RateLimiter {
+    enabled: AtomicBool,
     inner: Mutex<RateLimiterState>,
 }
 
 impl RateLimiter {
     pub fn new(enabled: bool, requests_per_minute: u32, burst_size: u32) -> Self {
         Self {
+            enabled: AtomicBool::new(enabled),
             inner: Mutex::new(RateLimiterState {
                 enabled,
                 requests_per_minute: requests_per_minute.max(1),
@@ -51,6 +54,7 @@ impl RateLimiter {
     }
 
     pub async fn update_config(&self, enabled: bool, requests_per_minute: u32, burst_size: u32) {
+        self.enabled.store(enabled, Ordering::Release);
         let mut state = self.inner.lock().await;
         state.enabled = enabled;
         state.requests_per_minute = requests_per_minute.max(1);
@@ -61,12 +65,16 @@ impl RateLimiter {
     }
 
     /// Checks token bucket rate limit for `ip`.
-    /// Returns `Ok(None)` when rate limiting is disabled, `Ok(Some(headers))` when allowed,
-    /// or `Err(RateLimitError)` when throttled (`HTTP 429`).
+    /// Returns `Ok(None)` when rate limiting is disabled (lock-free fast path),
+    /// `Ok(Some(headers))` when allowed, or `Err(RateLimitError)` when throttled (`HTTP 429`).
     pub async fn check_rate_limit(
         &self,
         ip: IpAddr,
     ) -> Result<Option<RateLimitHeaders>, RateLimitError> {
+        if !self.enabled.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+
         let mut state = self.inner.lock().await;
         if !state.enabled {
             return Ok(None);

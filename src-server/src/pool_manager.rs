@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::RwLock;
 use axum::http::HeaderMap;
 use crate::config::{Config, PoolConfig};
 use crate::worker_pool::WorkerPool;
@@ -13,7 +13,7 @@ pub struct RoutingRule {
 }
 
 pub struct PoolManager {
-    pub pools: HashMap<String, Arc<Mutex<WorkerPool>>>,
+    pub pools: HashMap<String, Arc<RwLock<WorkerPool>>>,
     pub routing_table: Vec<RoutingRule>,
 }
 
@@ -66,7 +66,7 @@ impl PoolManager {
             
             pools.insert(
                 pool_config.name.clone(),
-                Arc::new(Mutex::new(pool))
+                Arc::new(RwLock::new(pool))
             );
             
             routing_table.push(RoutingRule {
@@ -140,22 +140,20 @@ impl PoolManager {
             return true;
         }
         
-        // Prefix with wildcard: "/heavy-*" matches "/heavy-db.php"
-        if pattern.ends_with('*') {
-            let prefix = &pattern[..pattern.len() - 1];
-            return path.starts_with(prefix);
-        }
-        
-        // Directory pattern: "/api/*" matches "/api/users"
-        if pattern.ends_with("/*") {
-            let prefix = &pattern[..pattern.len() - 2];
-            return path.starts_with(prefix);
+        // Directory pattern: "/api/*" matches "/api" and "/api/users" (but NOT "/apiv2")
+        if let Some(prefix) = pattern.strip_suffix("/*") {
+            return path == prefix
+                || (path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/'));
         }
         
         // Suffix pattern: "/*.php" matches "/index.php"
-        if pattern.starts_with("/*") {
-            let suffix = &pattern[2..];
+        if let Some(suffix) = pattern.strip_prefix("/*") {
             return path.ends_with(suffix);
+        }
+        
+        // Prefix with wildcard: "/heavy-*" matches "/heavy-db.php"
+        if let Some(prefix) = pattern.strip_suffix('*') {
+            return path.starts_with(prefix);
         }
         
         false
@@ -165,7 +163,7 @@ impl PoolManager {
         println!("[PoolManager] Stopping all pools...");
         for (name, pool) in &self.pools {
             println!("[PoolManager] Stopping pool '{}'...", name);
-            let mut pool = pool.lock().await;
+            let mut pool = pool.write().await;
             pool.stop_all().await;
         }
         println!("[PoolManager] All pools stopped.");
@@ -200,7 +198,7 @@ impl PoolManager {
         self.get_pool_name_for_request(path, &empty_headers)
     }
 
-    pub fn get_pool(&self, name: &str) -> Option<&Arc<Mutex<WorkerPool>>> {
+    pub fn get_pool(&self, name: &str) -> Option<&Arc<RwLock<WorkerPool>>> {
         self.pools.get(name)
     }
 }
@@ -251,6 +249,15 @@ mod tests {
         assert_eq!(
             pm.get_pool_name_for_path("/api/report/monthly"),
             Some("heavy".to_string())
+        );
+        // Directory wildcard `/api/report/*` matches `/api/report` itself, but NOT `/api/reporting`
+        assert_eq!(
+            pm.get_pool_name_for_path("/api/report"),
+            Some("heavy".to_string())
+        );
+        assert_eq!(
+            pm.get_pool_name_for_path("/api/reporting"),
+            Some("fast".to_string())
         );
     }
 

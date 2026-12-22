@@ -2,10 +2,11 @@ use serde::Serialize;
 use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::config::Config;
 use crate::pool_manager::PoolManager;
+use crate::worker::{Worker, WorkerStats};
 
 /// Memory telemetry of an individual Linux process read from `/proc/[pid]/status`
 #[derive(Debug, Clone, Default, Serialize)]
@@ -182,15 +183,15 @@ pub struct AntiOomEngine;
 
 impl AntiOomEngine {
     pub fn start_monitor(
-        config_arc: Arc<Mutex<Config>>,
-        pool_manager_arc: Arc<Mutex<PoolManager>>,
+        config_arc: Arc<RwLock<Arc<Config>>>,
+        pool_manager_arc: Arc<RwLock<PoolManager>>,
     ) {
         tokio::spawn(async move {
             println!("[Anti-OOM Engine] Proactive background monitor started (/proc/[pid]/status + cgroups v2)");
 
             loop {
                 let (enabled, interval_ms, cgroup_curr_path, cgroup_max_path, cgroup_threshold_pct) = {
-                    let cfg = config_arc.lock().await;
+                    let cfg = Arc::clone(&*config_arc.read().await);
                     (
                         cfg.anti_oom.enabled,
                         cfg.anti_oom.check_interval_ms.max(200),
@@ -221,52 +222,88 @@ impl AntiOomEngine {
                     );
                 }
 
-                // 2. Inspect each pool and refresh /proc/[pid]/status VmRSS for all workers
+                // 2. Inspect each pool and refresh /proc/[pid]/status VmRSS lock-free for all workers
                 let pools_snapshot = {
-                    let pm = pool_manager_arc.lock().await;
+                    let pm = pool_manager_arc.read().await;
                     pm.pools
                         .iter()
                         .map(|(k, v)| (k.clone(), v.clone()))
                         .collect::<Vec<_>>()
                 };
 
-                let mut heaviest_candidate: Option<(String, Arc<Mutex<crate::worker::Worker>>, Config, u64)> = None;
+                let mut heaviest_candidate: Option<(String, usize, Arc<Mutex<Worker>>, Arc<WorkerStats>, Arc<Config>, u64)> = None;
 
                 for (pool_name, pool_arc) in &pools_snapshot {
-                    let (workers_list, pool_config) = {
-                        let pool = pool_arc.lock().await;
-                        (pool.workers.clone(), pool.config.clone())
+                    let (slots_list, pool_config) = {
+                        let pool = pool_arc.read().await;
+                        (pool.slots.clone(), Arc::clone(&pool.config))
                     };
 
-                    for worker_arc in workers_list {
-                        let mut worker = worker_arc.lock().await;
-                        worker.refresh_proc_memory();
+                    for slot in slots_list {
+                        // Lock-free /proc/[pid]/status refresh — never contends with php_handler or recycle!
+                        slot.stats.refresh_proc_memory();
 
-                        // Check if individual worker exceeded its proactive memory or request threshold
-                        if let Some(reason) = worker.should_restart(&pool_config) {
-                            println!(
-                                "[Anti-OOM Engine] Pool '{}' {} -> initiating graceful worker recycling",
-                                pool_name, reason
-                            );
-                            if let Err(e) = worker.graceful_recycle(&pool_config).await {
-                                eprintln!(
-                                    "[Anti-OOM Engine] Failed to recycle worker #{} in pool '{}': {}",
-                                    worker.index, pool_name, e
-                                );
+                        // If worker is dead (not currently draining), try non-blocking check/restart
+                        if !slot.stats.is_draining() {
+                            if let Ok(mut worker) = slot.worker.try_lock() {
+                                if !worker.check_health().await {
+                                    let w_arc = slot.worker.clone();
+                                    let cfg = Arc::clone(&pool_config);
+                                    let p_name = pool_name.clone();
+                                    let idx = slot.index;
+                                    drop(worker);
+                                    tokio::spawn(async move {
+                                        let mut w = w_arc.lock().await;
+                                        if let Err(e) = w.ensure_running(&cfg).await {
+                                            eprintln!(
+                                                "[Anti-OOM Engine] Failed to restart dead worker #{} in pool '{}': {}",
+                                                idx, p_name, e
+                                            );
+                                        }
+                                    });
+                                    continue;
+                                }
                             }
-                            continue;
                         }
 
-                        // Track heaviest idle/active worker in case container cgroup memory pressure requires proactive eviction
-                        if cgroup_pressure && worker.rss_bytes > 0 {
+                        // Check if individual worker exceeded its proactive memory or request threshold
+                        if !slot.stats.is_draining() {
+                            if let Some(reason) = slot.stats.should_restart(slot.index, &pool_config) {
+                                println!(
+                                    "[Anti-OOM Engine] Pool '{}' {} -> initiating non-blocking graceful worker recycling",
+                                    pool_name, reason
+                                );
+                                let w_arc = slot.worker.clone();
+                                let stats = slot.stats.clone();
+                                let idx = slot.index;
+                                let cfg = Arc::clone(&pool_config);
+                                let p_name = pool_name.clone();
+                                // Spawn recycling asynchronously so one pool/worker never stalls monitoring others
+                                tokio::spawn(async move {
+                                    if let Err(e) = Worker::graceful_recycle_slot(w_arc, stats, idx, &cfg, false).await {
+                                        eprintln!(
+                                            "[Anti-OOM Engine] Failed to recycle worker #{} in pool '{}': {}",
+                                            idx, p_name, e
+                                        );
+                                    }
+                                });
+                                continue;
+                            }
+                        }
+
+                        // Track heaviest non-draining worker in case container cgroup memory pressure requires proactive eviction
+                        let rss = slot.stats.rss_bytes();
+                        if cgroup_pressure && rss > 0 && !slot.stats.is_draining() {
                             match &heaviest_candidate {
-                                Some((_, _, _, max_rss)) if worker.rss_bytes <= *max_rss => {}
+                                Some((_, _, _, _, _, max_rss)) if rss <= *max_rss => {}
                                 _ => {
                                     heaviest_candidate = Some((
                                         pool_name.clone(),
-                                        worker_arc.clone(),
-                                        pool_config.clone(),
-                                        worker.rss_bytes,
+                                        slot.index,
+                                        slot.worker.clone(),
+                                        slot.stats.clone(),
+                                        Arc::clone(&pool_config),
+                                        rss,
                                     ));
                                 }
                             }
@@ -274,18 +311,18 @@ impl AntiOomEngine {
                     }
                 }
 
-                // 3. If container cgroup memory is above threshold and no individual worker was recycled yet,
-                // proactively recycle the worker with the highest VmRSS across pools.
+                // 3. If container cgroup memory is above threshold, proactively recycle the worker with highest VmRSS.
                 if cgroup_pressure {
-                    if let Some((target_pool, worker_arc, pool_config, rss_bytes)) = heaviest_candidate {
-                        let mut worker = worker_arc.lock().await;
+                    if let Some((target_pool, idx, worker_arc, stats, pool_config, rss_bytes)) = heaviest_candidate {
                         println!(
                             "[Anti-OOM Engine] Recycling heaviest worker #{} in pool '{}' (VmRSS: {} MB) due to cgroup memory pressure",
-                            worker.index,
+                            idx,
                             target_pool,
                             rss_bytes / 1024 / 1024
                         );
-                        let _ = worker.graceful_recycle(&pool_config).await;
+                        tokio::spawn(async move {
+                            let _ = Worker::graceful_recycle_slot(worker_arc, stats, idx, &pool_config, false).await;
+                        });
                     }
                 }
             }

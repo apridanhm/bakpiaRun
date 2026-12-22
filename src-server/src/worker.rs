@@ -1,30 +1,167 @@
 use crate::anti_oom::read_process_proc_status;
 use crate::config::Config;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tokio::time::{sleep, Duration};
 
+/// Lock-free atomic telemetry and lifecycle state shared between `Worker`, `WorkerSlot`,
+/// `health_handler`, `metrics_handler`, and `AntiOomEngine`.
+/// Reading `/health` or `/metrics` never needs to lock `Mutex<Worker>`.
+#[derive(Default)]
+pub struct WorkerStats {
+    pub pid: AtomicU32,
+    pub alive: AtomicBool,
+    pub draining: AtomicBool,
+    pub in_flight: AtomicUsize,
+    pub requests_handled: AtomicU64,
+    pub recycle_count: AtomicU64,
+    pub last_memory: AtomicU64,
+    pub last_peak: AtomicU64,
+    pub rss_bytes: AtomicU64,
+    pub hwm_bytes: AtomicU64,
+}
+
+impl WorkerStats {
+    pub fn pid_opt(&self) -> Option<u32> {
+        let p = self.pid.load(Ordering::Acquire);
+        if p == 0 { None } else { Some(p) }
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+
+    pub fn active_requests(&self) -> usize {
+        self.in_flight.load(Ordering::Acquire)
+    }
+
+    pub fn requests_handled(&self) -> u64 {
+        self.requests_handled.load(Ordering::Relaxed)
+    }
+
+    pub fn recycle_count(&self) -> u64 {
+        self.recycle_count.load(Ordering::Relaxed)
+    }
+
+    pub fn last_memory(&self) -> u64 {
+        self.last_memory.load(Ordering::Relaxed)
+    }
+
+    pub fn last_peak(&self) -> u64 {
+        self.last_peak.load(Ordering::Relaxed)
+    }
+
+    pub fn rss_bytes(&self) -> u64 {
+        self.rss_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn hwm_bytes(&self) -> u64 {
+        self.hwm_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Reads `/proc/[pid]/status` using the atomic PID without holding any Mutex.
+    pub fn refresh_proc_memory(&self) {
+        if let Some(pid) = self.pid_opt() {
+            if let Some(proc_mem) = read_process_proc_status(pid) {
+                self.rss_bytes.store(proc_mem.vm_rss_bytes, Ordering::Relaxed);
+                self.hwm_bytes.store(proc_mem.vm_hwm_bytes, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Lock-free hot-path stats update after a PHP request completes.
+    /// Avoids `/proc/[pid]/status` syscalls on fast requests (Anti-OOM Engine refreshes
+    /// `/proc` periodically in the background; we only sample inline on memory spikes).
+    pub fn record_request(&self, memory: u64, peak: u64, config: &Config) -> u64 {
+        let count = self.requests_handled.fetch_add(1, Ordering::Relaxed) + 1;
+        self.last_memory.store(memory, Ordering::Relaxed);
+        self.last_peak.store(peak, Ordering::Relaxed);
+
+        let threshold_trigger = (config.php.memory_limit_mb * 1024 * 1024) * 3 / 4;
+        if peak >= threshold_trigger || memory >= threshold_trigger {
+            self.refresh_proc_memory();
+        }
+        count
+    }
+
+    /// Lock-free evaluation of whether this worker should be proactively recycled based on:
+    /// 1. `/proc/[pid]/status` `VmRSS` exceeding `worker_threshold_percent` of `memory_limit_mb`
+    /// 2. PHP `memory_get_peak_usage(true)` or `memory_get_usage(true)` exceeding threshold
+    /// 3. `requests_handled` reaching `max_requests`
+    pub fn should_restart(&self, index: usize, config: &Config) -> Option<String> {
+        if !config.anti_oom.enabled {
+            return None;
+        }
+
+        let limit_bytes = config.php.memory_limit_mb * 1024 * 1024;
+        let threshold_pct = config.anti_oom.worker_threshold_percent.clamp(1, 100);
+        let threshold_bytes = (limit_bytes * threshold_pct) / 100;
+        let pid = self.pid_opt();
+
+        // 1. Check OS-level VmRSS from /proc/[pid]/status
+        let rss = self.rss_bytes();
+        if rss > threshold_bytes {
+            return Some(format!(
+                "Worker #{} (PID {:?}): /proc/[pid]/status VmRSS exceeded threshold ({} MB > {} MB [{}% of {} MB])",
+                index,
+                pid,
+                rss / 1024 / 1024,
+                threshold_bytes / 1024 / 1024,
+                threshold_pct,
+                config.php.memory_limit_mb
+            ));
+        }
+
+        // 2. Check PHP peak / current memory reported via UDS IPC
+        let observed_php_mem = self.last_memory().max(self.last_peak());
+        if observed_php_mem > threshold_bytes {
+            return Some(format!(
+                "Worker #{} (PID {:?}): PHP memory threshold exceeded ({} MB > {} MB [{}% of {} MB])",
+                index,
+                pid,
+                observed_php_mem / 1024 / 1024,
+                threshold_bytes / 1024 / 1024,
+                threshold_pct,
+                config.php.memory_limit_mb
+            ));
+        }
+
+        // 3. Check max_requests lifecycle limit
+        let reqs = self.requests_handled();
+        if reqs >= config.php.max_requests {
+            return Some(format!(
+                "Worker #{} (PID {:?}): Max requests reached ({} >= {})",
+                index, pid, reqs, config.php.max_requests
+            ));
+        }
+
+        None
+    }
+}
+
+/// Ensures `draining` flag is always cleared when recycling finishes or is aborted.
+struct DrainingResetGuard(Arc<WorkerStats>);
+
+impl Drop for DrainingResetGuard {
+    fn drop(&mut self) {
+        self.0.draining.store(false, Ordering::Release);
+    }
+}
+
 pub struct Worker {
     pub index: usize,
     pub process: Option<Child>,
     pub pid: Option<u32>,
     pub socket_path: String,
-    pub requests_handled: u64,
-    pub last_memory: u64,
-    pub last_peak: u64,
-    /// Resident Set Size (VmRSS) read from `/proc/[pid]/status` in bytes
-    pub rss_bytes: u64,
-    /// High Water Mark (VmHWM) read from `/proc/[pid]/status` in bytes
-    pub hwm_bytes: u64,
-    /// Lock-free real-time count of active/queued requests assigned to this worker
-    pub in_flight: Arc<AtomicUsize>,
-    /// Lock-free flag indicating the worker is draining for graceful recycling
-    pub draining: Arc<AtomicBool>,
-    /// Total number of times this worker has been proactively recycled by the Anti-OOM Engine
-    pub recycle_count: u64,
+    /// Shared lock-free atomic stats & flags
+    pub stats: Arc<WorkerStats>,
     /// Dedicated persistent keep-alive Unix Domain Socket stream to this PHP worker
     pub ipc_stream: Arc<Mutex<Option<UnixStream>>>,
 }
@@ -36,24 +173,9 @@ impl Worker {
             process: None,
             pid: None,
             socket_path,
-            requests_handled: 0,
-            last_memory: 0,
-            last_peak: 0,
-            rss_bytes: 0,
-            hwm_bytes: 0,
-            in_flight: Arc::new(AtomicUsize::new(0)),
-            draining: Arc::new(AtomicBool::new(false)),
-            recycle_count: 0,
+            stats: Arc::new(WorkerStats::default()),
             ipc_stream: Arc::new(Mutex::new(None)),
         }
-    }
-
-    pub fn active_requests(&self) -> usize {
-        self.in_flight.load(Ordering::Acquire)
-    }
-
-    pub fn is_draining(&self) -> bool {
-        self.draining.load(Ordering::Acquire)
     }
 
     pub async fn start(&mut self, config: &Config) -> Result<(), String> {
@@ -156,12 +278,12 @@ impl Worker {
             .spawn()
             .map_err(|e| format!("Failed to spawn worker #{}: {}", self.index, e))?;
 
-        self.pid = child.id();
+        let new_pid = child.id();
+        self.pid = new_pid;
         self.process = Some(child);
-        self.requests_handled = 0;
-        self.last_memory = 0;
-        self.last_peak = 0;
-        self.draining.store(false, Ordering::Release);
+        self.stats.requests_handled.store(0, Ordering::Release);
+        self.stats.last_memory.store(0, Ordering::Release);
+        self.stats.last_peak.store(0, Ordering::Release);
 
         println!(
             "[Supervisor] PHP worker #{} started (PID: {:?}, Socket: {})",
@@ -179,11 +301,16 @@ impl Worker {
             waited_ms += 5;
         }
 
-        self.refresh_proc_memory();
+        // Publish PID and alive status AFTER socket is ready for connections
+        self.stats.pid.store(new_pid.unwrap_or(0), Ordering::Release);
+        self.stats.alive.store(true, Ordering::Release);
+        self.stats.refresh_proc_memory();
         Ok(())
     }
 
     pub async fn stop(&mut self) {
+        self.stats.alive.store(false, Ordering::Release);
+
         // Close keep-alive UDS stream first so PHP worker breaks out of stream_select cleanly
         {
             let mut stream_guard = self.ipc_stream.lock().await;
@@ -202,48 +329,48 @@ impl Worker {
 
             let _ = child.wait().await;
             self.pid = None;
-            self.rss_bytes = 0;
-            self.hwm_bytes = 0;
+            self.stats.pid.store(0, Ordering::Release);
+            self.stats.rss_bytes.store(0, Ordering::Release);
+            self.stats.hwm_bytes.store(0, Ordering::Release);
             println!("[Supervisor] PHP worker #{} stopped", self.index);
         }
     }
 
-    /// Reads `/proc/[pid]/status` to update OS-level `VmRSS` and `VmHWM` for this worker.
-    pub fn refresh_proc_memory(&mut self) {
-        if let Some(pid) = self.pid {
-            if let Some(proc_mem) = read_process_proc_status(pid) {
-                self.rss_bytes = proc_mem.vm_rss_bytes;
-                self.hwm_bytes = proc_mem.vm_hwm_bytes;
-            }
-        }
-    }
-
-    /// Graceful Worker Recycling:
-    /// 1. Atomically marks worker as `draining = true` so the router stops assigning new requests.
-    /// 2. Waits for any active in-flight requests (`in_flight` atomic counter) to finish.
-    /// 3. Terminates the old PHP worker process and immediately spawns a fresh replacement.
-    pub async fn graceful_recycle(&mut self, config: &Config) -> Result<(), String> {
-        if self.draining.swap(true, Ordering::AcqRel) {
+    /// Non-blocking Graceful Worker Recycling:
+    /// 1. Atomically marks worker as `draining = true` (unless caller already marked it).
+    /// 2. Waits for any active in-flight request (`in_flight` atomic counter) to finish
+    ///    **WITHOUT holding `Mutex<Worker>`** so nothing blocks while draining.
+    /// 3. Acquires `Mutex<Worker>` only for the brief `stop` -> `start` swap, then clears `draining`.
+    pub async fn graceful_recycle_slot(
+        worker_arc: Arc<Mutex<Worker>>,
+        stats: Arc<WorkerStats>,
+        index: usize,
+        config: &Config,
+        already_marked_draining: bool,
+    ) -> Result<(), String> {
+        if !already_marked_draining && stats.draining.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
+        let _reset_guard = DrainingResetGuard(stats.clone());
+
         println!(
             "[Anti-OOM] Gracefully recycling worker #{} (PID: {:?}, active_requests: {})...",
-            self.index,
-            self.pid,
-            self.active_requests()
+            index,
+            stats.pid_opt(),
+            stats.active_requests()
         );
 
+        // Wait OUTSIDE worker mutex so telemetry and other tasks are never stalled
         let mut waited_ms = 0u64;
-        while self.active_requests() > 0 && waited_ms < 2000 {
+        while stats.active_requests() > 0 && waited_ms < 2000 {
             sleep(Duration::from_millis(10)).await;
             waited_ms += 10;
         }
 
-        self.stop().await;
-        self.recycle_count += 1;
-        let res = self.start(config).await;
-        self.draining.store(false, Ordering::Release);
-        res
+        let mut worker = worker_arc.lock().await;
+        worker.stop().await;
+        stats.recycle_count.fetch_add(1, Ordering::AcqRel);
+        worker.start(config).await
     }
 
     pub async fn check_health(&mut self) -> bool {
@@ -252,15 +379,22 @@ impl Worker {
                 Ok(Some(status)) => {
                     println!("[Supervisor] Worker #{} exited: {}", self.index, status);
                     self.pid = None;
+                    self.stats.pid.store(0, Ordering::Release);
+                    self.stats.alive.store(false, Ordering::Release);
                     false
                 }
-                Ok(None) => true,
+                Ok(None) => {
+                    self.stats.alive.store(true, Ordering::Release);
+                    true
+                }
                 Err(e) => {
                     eprintln!("[Supervisor] Error checking worker #{}: {}", self.index, e);
+                    self.stats.alive.store(false, Ordering::Release);
                     false
                 }
             }
         } else {
+            self.stats.alive.store(false, Ordering::Release);
             false
         }
     }
@@ -272,63 +406,5 @@ impl Worker {
             self.start(config).await?;
         }
         Ok(())
-    }
-
-    /// Evaluates whether the worker should be proactively recycled based on:
-    /// 1. `/proc/[pid]/status` `VmRSS` exceeding `worker_threshold_percent` of `memory_limit_mb`
-    /// 2. PHP `memory_get_peak_usage(true)` or `memory_get_usage(true)` exceeding threshold
-    /// 3. `requests_handled` reaching `max_requests`
-    pub fn should_restart(&self, config: &Config) -> Option<String> {
-        if !config.anti_oom.enabled {
-            return None;
-        }
-
-        let limit_bytes = config.php.memory_limit_mb * 1024 * 1024;
-        let threshold_pct = config.anti_oom.worker_threshold_percent.clamp(1, 100);
-        let threshold_bytes = (limit_bytes * threshold_pct) / 100;
-
-        // 1. Check OS-level VmRSS from /proc/[pid]/status
-        if self.rss_bytes > threshold_bytes {
-            return Some(format!(
-                "Worker #{} (PID {:?}): /proc/[pid]/status VmRSS exceeded threshold ({} MB > {} MB [{}% of {} MB])",
-                self.index,
-                self.pid,
-                self.rss_bytes / 1024 / 1024,
-                threshold_bytes / 1024 / 1024,
-                threshold_pct,
-                config.php.memory_limit_mb
-            ));
-        }
-
-        // 2. Check PHP peak / current memory reported via UDS IPC
-        let observed_php_mem = self.last_memory.max(self.last_peak);
-        if observed_php_mem > threshold_bytes {
-            return Some(format!(
-                "Worker #{} (PID {:?}): PHP memory threshold exceeded ({} MB > {} MB [{}% of {} MB])",
-                self.index,
-                self.pid,
-                observed_php_mem / 1024 / 1024,
-                threshold_bytes / 1024 / 1024,
-                threshold_pct,
-                config.php.memory_limit_mb
-            ));
-        }
-
-        // 3. Check max_requests lifecycle limit
-        if self.requests_handled >= config.php.max_requests {
-            return Some(format!(
-                "Worker #{} (PID {:?}): Max requests reached ({} >= {})",
-                self.index, self.pid, self.requests_handled, config.php.max_requests
-            ));
-        }
-
-        None
-    }
-
-    pub fn update_stats(&mut self, memory: u64, peak: u64) {
-        self.requests_handled += 1;
-        self.last_memory = memory;
-        self.last_peak = peak;
-        self.refresh_proc_memory();
     }
 }

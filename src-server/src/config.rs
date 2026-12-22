@@ -393,6 +393,13 @@ impl Config {
                 self.php.front_controller = enabled;
             }
         }
+        if let Ok(token) = env::var("BAKPIA_ADMIN_TOKEN")
+            .or_else(|_| env::var("BAKPIARUN_ADMIN_TOKEN"))
+        {
+            if !token.trim().is_empty() {
+                self.server.admin_token = Some(token);
+            }
+        }
     }
 
     // Get socket path untuk worker index
