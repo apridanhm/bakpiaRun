@@ -36,6 +36,18 @@ class BakpiaLaravelBridge
     }
 
     /**
+     * Pre-boot Laravel & seluruh Service Provider saat worker baru menyala agar
+     * request pertama pengguna langsung berjalan dalam warm state tanpa cold-start delay.
+     */
+    public function warmup(): void
+    {
+        $this->ensureBooted();
+        if (is_object($this->kernel) && method_exists($this->kernel, 'bootstrap')) {
+            $this->kernel->bootstrap();
+        }
+    }
+
+    /**
      * @param array<string, mixed> $queryParams
      * @param array<string, mixed> $postParams
      * @param array<string, mixed> $cookies

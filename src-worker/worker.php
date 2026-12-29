@@ -187,7 +187,12 @@ if ($isLaravelApp) {
     if (is_file($bridgeFile)) {
         require_once $bridgeFile;
         $laravelBridge = new BakpiaLaravelBridge($projectRoot);
-        bakpia_log("[PHP Worker] Laravel application detected at {$projectRoot} (Persistent Bridge Ready)");
+        try {
+            $laravelBridge->warmup();
+            bakpia_log("[PHP Worker] Laravel application detected & pre-warmed at {$projectRoot} (Persistent Bridge Ready)");
+        } catch (Throwable $e) {
+            bakpia_log("[PHP Worker] Laravel detected at {$projectRoot} (warmup deferred: " . $e->getMessage() . ")");
+        }
     }
 }
 
