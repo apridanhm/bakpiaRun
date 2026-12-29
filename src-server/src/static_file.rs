@@ -158,10 +158,13 @@ pub async fn try_serve_static_file(
         .unwrap_or("");
     let mime_type = get_mime_type(extension);
 
+    let content_len = content.len();
+
     Some(
         Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, mime_type)
+            .header(header::CONTENT_LENGTH, content_len)
             .header(header::CACHE_CONTROL, cache_control)
             .header(header::ETAG, etag)
             .header(header::LAST_MODIFIED, last_modified)

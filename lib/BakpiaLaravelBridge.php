@@ -36,14 +36,27 @@ class BakpiaLaravelBridge
     }
 
     /**
-     * Pre-boot Laravel & seluruh Service Provider saat worker baru menyala agar
-     * request pertama pengguna langsung berjalan dalam warm state tanpa cold-start delay.
+     * Pre-boot Laravel, Service Provider, Router, & core HTTP classes saat worker baru menyala
+     * agar request pertama pengguna langsung berjalan dalam warm state tanpa cold-start delay.
      */
     public function warmup(): void
     {
         $this->ensureBooted();
         if (is_object($this->kernel) && method_exists($this->kernel, 'bootstrap')) {
             $this->kernel->bootstrap();
+        }
+        if (is_object($this->app) && method_exists($this->app, 'make')) {
+            try {
+                $this->app->make('router');
+            } catch (\Throwable $e) {
+                // Abaikan jika router belum terdaftar
+            }
+        }
+        if (class_exists(\Illuminate\Http\Request::class)) {
+            \Illuminate\Http\Request::create('/__bakpiarun_warmup', 'GET');
+        }
+        if (class_exists(\Illuminate\Http\JsonResponse::class)) {
+            new \Illuminate\Http\JsonResponse(['ok' => true]);
         }
     }
 

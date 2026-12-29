@@ -572,7 +572,10 @@ pub async fn php_handler(
             }
 
             for (hdr_k, hdr_v) in &php_response.headers {
-                if !hdr_k.eq_ignore_ascii_case("content-type") {
+                if !hdr_k.eq_ignore_ascii_case("content-type")
+                    && !hdr_k.eq_ignore_ascii_case("content-length")
+                    && !hdr_k.eq_ignore_ascii_case("transfer-encoding")
+                {
                     if let (Ok(name), Ok(val)) = (
                         HeaderName::from_bytes(hdr_k.as_bytes()),
                         HeaderValue::from_str(hdr_v),
@@ -580,6 +583,16 @@ pub async fn php_handler(
                         builder = builder.header(name, val);
                     }
                 }
+            }
+
+            // Explicitly set Content-Length so Hyper avoids unnecessary chunked/close-delimited
+            // framing when CompressionLayer skips small or uncompressed responses (e.g. `ab`/API JSON).
+            // When CompressionLayer DOES compress, tower-http automatically removes Content-Length.
+            if !matches!(status_code.as_u16(), 100..=199 | 204 | 304) && method != Method::HEAD {
+                builder = builder.header(
+                    axum::http::header::CONTENT_LENGTH,
+                    php_response.body.len(),
+                );
             }
 
             for cookie_hdr in &php_response.cookies {
@@ -817,11 +830,13 @@ pub async fn health_handler(State(state): State<AppState>) -> Response {
         StatusCode::SERVICE_UNAVAILABLE
     };
 
-    (
-        status,
-        [(axum::http::header::CONTENT_TYPE, "application/json")],
-        Body::from(serde_json::to_string_pretty(&response).unwrap()),
-    )
+    let body = serde_json::to_string_pretty(&response).unwrap();
+    Response::builder()
+        .status(status)
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .header(axum::http::header::CONTENT_LENGTH, body.len())
+        .body(Body::from(body))
+        .unwrap()
         .into_response()
 }
 
@@ -1040,11 +1055,13 @@ pub async fn metrics_handler(State(state): State<AppState>) -> Response {
         ));
     }
 
-    (
-        StatusCode::OK,
-        [(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-        Body::from(output),
-    )
+    let body_len = output.len();
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(axum::http::header::CONTENT_LENGTH, body_len)
+        .body(Body::from(output))
+        .unwrap()
         .into_response()
 }
 
@@ -1214,5 +1231,112 @@ pub async fn get_job_status(
             })),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::Request;
+    use axum::routing::get;
+    use axum::Router;
+    use tower::ServiceExt;
+    use tower_http::compression::{predicate::SizeAbove, CompressionLayer};
+    use tower_http::CompressionLevel;
+
+    #[tokio::test]
+    async fn test_explicit_content_length_preserved_by_compression_layer_when_uncompressed() {
+        let app = Router::new()
+            .route(
+                "/small",
+                get(|| async {
+                    let payload = r#"{"ok":true,"pool":"fast"}"#;
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(axum::http::header::CONTENT_TYPE, "application/json")
+                        .header(axum::http::header::CONTENT_LENGTH, payload.len())
+                        .body(Body::from(payload))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/large",
+                get(|| async {
+                    let payload = "a".repeat(2048);
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(axum::http::header::CONTENT_TYPE, "application/json")
+                        .header(axum::http::header::CONTENT_LENGTH, payload.len())
+                        .body(Body::from(payload))
+                        .unwrap()
+                }),
+            )
+            .layer(
+                CompressionLayer::new()
+                    .quality(CompressionLevel::Precise(6))
+                    .compress_when(SizeAbove::new(1024)),
+            );
+
+        // Small response (even with Accept-Encoding: gzip) keeps exact Content-Length -> no chunked/Nagle stall
+        let small_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/small")
+                    .header("accept-encoding", "gzip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(small_resp.status(), StatusCode::OK);
+        assert_eq!(
+            small_resp
+                .headers()
+                .get(axum::http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("25")
+        );
+        assert!(small_resp
+            .headers()
+            .get(axum::http::header::CONTENT_ENCODING)
+            .is_none());
+
+        // Large response without Accept-Encoding (e.g. ApacheBench `ab`) keeps exact Content-Length
+        let large_plain = app
+            .clone()
+            .oneshot(Request::builder().uri("/large").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            large_plain
+                .headers()
+                .get(axum::http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("2048")
+        );
+
+        // Large response with Accept-Encoding: gzip is compressed and Content-Length is removed cleanly
+        let large_gzip = app
+            .oneshot(
+                Request::builder()
+                    .uri("/large")
+                    .header("accept-encoding", "gzip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            large_gzip
+                .headers()
+                .get(axum::http::header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        assert!(large_gzip
+            .headers()
+            .get(axum::http::header::CONTENT_LENGTH)
+            .is_none());
     }
 }

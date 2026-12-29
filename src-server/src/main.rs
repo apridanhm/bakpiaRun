@@ -451,11 +451,13 @@ async fn main() {
         });
     }
 
-    // Start HTTP server using pre-bound listener with graceful connection draining
+    // Start HTTP server using pre-bound listener with TCP_NODELAY (prevents 200ms Nagle +
+    // Delayed-ACK stalls on small JSON/HTTP responses) and graceful connection draining
     if let Err(e) = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .tcp_nodelay(true)
     .with_graceful_shutdown(async move {
         shutdown_notify_waiter.notified().await;
     })
