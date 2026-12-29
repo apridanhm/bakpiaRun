@@ -103,10 +103,16 @@ impl WorkerPool {
         }
     }
 
-    /// Claims an idle non-draining worker using lock-free atomics once the caller already holds
-    /// a pool-level `OwnedSemaphorePermit`.
-    /// Returns `Err(permit)` only if every single worker in the pool is currently `draining`
-    /// (e.g., a 1-worker pool mid-recycle), allowing the caller to yield briefly and retry.
+    /// Claims an idle non-draining worker using **Hot-First Idle Dispatch** (lock-free atomics)
+    /// once the caller already holds a pool-level `OwnedSemaphorePermit`:
+    /// 1. Fast-path: scans `0..len` so low-concurrency traffic (e.g., interactive browser browsing)
+    ///    consistently reuses the hottest already-warmed worker (warm Laravel/Blade/OPcache/PDO +
+    ///    CPU cache locality) instead of cold-warming all N workers one by one.
+    /// 2. High-concurrency: concurrent callers atomically claim distinct idle workers (`0`, `1`,
+    ///    `2`, ...) via `compare_exchange(0, 1)` with zero lock contention.
+    /// 3. Fallback: if every non-draining worker briefly has `in_flight >= 1`, rotates via
+    ///    `current_index` to spread least-loaded selection evenly.
+    /// Returns `Err(permit)` only if every single worker in the pool is currently `draining`.
     pub fn try_claim_worker(
         &self,
         permit: OwnedSemaphorePermit,
@@ -115,50 +121,55 @@ impl WorkerPool {
         if len == 0 {
             return Err(permit);
         }
-        let start = self.current_index.fetch_add(1, Ordering::Relaxed) % len;
 
-        let mut best_idx: Option<usize> = None;
-        let mut min_load = usize::MAX;
-
-        for offset in 0..len {
-            let idx = (start + offset) % len;
+        // Phase 1: Hot-First Idle scan (0..len) — reuses already-warm idle workers first
+        for idx in 0..len {
             let slot = &self.slots[idx];
 
             if slot.stats.is_draining() {
                 continue;
             }
 
-            // Fast-path: atomically claim an idle worker (in_flight == 0)
-            match slot
+            if slot
                 .stats
                 .in_flight
                 .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
             {
-                Ok(_) => {
-                    return Ok(SelectedWorker {
-                        index: idx,
-                        worker: slot.worker.clone(),
+                return Ok(SelectedWorker {
+                    index: idx,
+                    worker: slot.worker.clone(),
+                    stats: slot.stats.clone(),
+                    guard: InFlightGuard {
                         stats: slot.stats.clone(),
-                        guard: InFlightGuard {
-                            stats: slot.stats.clone(),
-                            _permit: permit,
-                        },
-                        ipc_stream: slot.ipc_stream.clone(),
-                        socket_path: Arc::clone(&slot.socket_path),
-                        pid: slot.stats.pid.load(Ordering::Acquire),
-                    });
-                }
-                Err(current_load) => {
-                    if current_load < min_load {
-                        min_load = current_load;
-                        best_idx = Some(idx);
-                    }
-                }
+                        _permit: permit,
+                    },
+                    ipc_stream: slot.ipc_stream.clone(),
+                    socket_path: Arc::clone(&slot.socket_path),
+                    pid: slot.stats.pid.load(Ordering::Acquire),
+                });
             }
         }
 
-        // Brief overlap when a worker is draining and permits == worker_count:
-        // pick the least-loaded non-draining worker.
+        // Phase 2: All non-draining workers currently have >= 1 active request;
+        // pick the least-loaded non-draining worker starting from rotating offset.
+        let start = self.current_index.fetch_add(1, Ordering::Relaxed) % len;
+        let mut best_idx: Option<usize> = None;
+        let mut min_load = usize::MAX;
+
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            let slot = &self.slots[idx];
+            if slot.stats.is_draining() {
+                continue;
+            }
+            let current_load = slot.stats.in_flight.load(Ordering::Acquire);
+            if current_load < min_load {
+                min_load = current_load;
+                best_idx = Some(idx);
+            }
+        }
+
         if let Some(chosen) = best_idx {
             let slot = &self.slots[chosen];
             slot.stats.in_flight.fetch_add(1, Ordering::AcqRel);
@@ -420,5 +431,25 @@ db_proxy:
         let permit = pool.concurrency_sem.clone().acquire_owned().await.unwrap();
         let selected = pool.try_claim_worker(permit).ok().expect("worker #1 available");
         assert_eq!(selected.index, 1);
+    }
+
+    #[tokio::test]
+    async fn test_hot_first_idle_dispatch_reuses_warm_worker() {
+        let cfg = test_config(4);
+        let pool_arc = Arc::new(RwLock::new(WorkerPool::new(4, &cfg)));
+
+        // Sequential requests reuse hot worker #0 instead of cold-warming workers #1..#3
+        for _ in 0..3 {
+            let (w, _, _) = WorkerPool::acquire_worker(&pool_arc).await.unwrap();
+            assert_eq!(w.index, 0);
+        }
+
+        // Concurrent requests fan out cleanly across workers #0, #1, #2
+        let (w0, _, _) = WorkerPool::acquire_worker(&pool_arc).await.unwrap();
+        let (w1, _, _) = WorkerPool::acquire_worker(&pool_arc).await.unwrap();
+        let (w2, _, _) = WorkerPool::acquire_worker(&pool_arc).await.unwrap();
+        assert_eq!(w0.index, 0);
+        assert_eq!(w1.index, 1);
+        assert_eq!(w2.index, 2);
     }
 }
